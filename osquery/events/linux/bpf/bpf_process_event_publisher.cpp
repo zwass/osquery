@@ -157,6 +157,8 @@ int BPFProcessEventPublisher::handleEvent(void* ctx,
   event.cgroup_id = raw_event->cgroup_id;
   event.exit_code = raw_event->exit_code;
   event.duration = raw_event->duration;
+  event.exec_flags = raw_event->exec_flags;
+  event.syscall_id = static_cast<ProcessEventSyscall>(raw_event->syscall_id);
   event.probe_error = raw_event->probe_error;
   event.probe_error_mask = raw_event->probe_error_mask;
 

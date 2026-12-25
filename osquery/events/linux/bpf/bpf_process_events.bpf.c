@@ -191,6 +191,26 @@ struct syscall_exit_execve_args {
   long ret; // Return value: 0 on success, -errno on failure
 };
 
+// execveat(dirfd, pathname, argv, envp, flags). Syscall tracepoints store every
+// argument in its own 8-byte slot regardless of the declared C type, so fd and
+// flags are long here even though the syscall declares them int.
+//
+// execveat is how fexecve() is implemented (glibc 2.27+) and how a program is
+// run straight out of an anonymous memfd, so a probe that watches only execve
+// misses exactly the executions that are hardest to account for afterwards.
+struct syscall_enter_execveat_args {
+  unsigned short common_type;
+  unsigned char common_flags;
+  unsigned char common_preempt_count;
+  int common_pid;
+  long syscall_nr;
+  long fd;
+  const char* filename;
+  const char* const* argv;
+  const char* const* envp;
+  long flags;
+};
+
 // -----------------------------------------------------------------------
 // CWD path helper
 //
@@ -239,18 +259,27 @@ static __attribute__((noinline)) void fill_cwd(struct process_event* event,
   char names[MAX_CWD_DEPTH][MAX_CWD_COMPONENT];
   int count = 0;
 
+  // Set only when the walk actually terminates at the root. If it is still
+  // zero afterwards, the chain was deeper than MAX_CWD_DEPTH (or a read
+  // failed), so what was collected is just the innermost part of the path.
+  int reached_root = 0;
+
 #pragma unroll
   for (int i = 0; i < MAX_CWD_DEPTH; i++) {
-    if (!dentry)
+    if (!dentry) {
+      reached_root = 1;
       break;
+    }
 
     struct dentry* parent;
     if (bpf_probe_read_kernel(&parent, sizeof(parent), &dentry->d_parent) < 0)
       break;
 
     // Stop at the mount-point root or the filesystem root.
-    if (parent == dentry || dentry == mnt_root)
+    if (parent == dentry || dentry == mnt_root) {
+      reached_root = 1;
       break;
+    }
 
     const unsigned char* name_ptr;
     if (bpf_probe_read_kernel(
@@ -266,6 +295,10 @@ static __attribute__((noinline)) void fill_cwd(struct process_event* event,
     dentry = parent;
   }
 
+  if (!reached_root) {
+    set_probe_error(event, PROCESS_EVENT_PROBE_ERR_CWD_TRUNCATED);
+  }
+
   if (count == 0) {
     return; // Already at root — "/" default is correct.
   }
@@ -274,8 +307,21 @@ static __attribute__((noinline)) void fill_cwd(struct process_event* event,
   // __u64 pos: the break check `if (pos >= N)` is a direct 64-bit compare,
   // letting the verifier constrain pos in the fall-through path (same
   // reasoning as total_len in the args loop below).
-  __u64 pos = 0;
-  event->cwd[pos++] = '/';
+  // A truncated walk is prefixed with "..." so the result cannot be read as a
+  // complete absolute path. Reporting "/cc/dd" for /a/b/cc/dd would be worse
+  // than reporting nothing, because it is a valid-looking path to a different
+  // directory.
+  __u64 pos;
+  if (reached_root) {
+    event->cwd[0] = '/';
+    pos = 1;
+  } else {
+    event->cwd[0] = '.';
+    event->cwd[1] = '.';
+    event->cwd[2] = '.';
+    event->cwd[3] = '/';
+    pos = 4;
+  }
 
 #pragma unroll
   for (int i = MAX_CWD_DEPTH - 1; i >= 0; i--) {
@@ -408,18 +454,23 @@ static __attribute__((noinline)) int fill_path_from_mm_exe_file(
 
   char names[MAX_CWD_DEPTH][MAX_CWD_COMPONENT];
   int count = 0;
+  int reached_root = 0;
 
 #pragma unroll
   for (int i = 0; i < MAX_CWD_DEPTH; i++) {
-    if (!dentry)
+    if (!dentry) {
+      reached_root = 1;
       break;
+    }
 
     struct dentry* parent = 0;
     if (bpf_probe_read_kernel(&parent, sizeof(parent), &dentry->d_parent) < 0)
       break;
 
-    if (parent == dentry || dentry == mnt_root)
+    if (parent == dentry || dentry == mnt_root) {
+      reached_root = 1;
       break;
+    }
 
     const unsigned char* name_ptr = 0;
     if (bpf_probe_read_kernel(
@@ -435,8 +486,20 @@ static __attribute__((noinline)) int fill_path_from_mm_exe_file(
     dentry = parent;
   }
 
-  __u64 pos = 0;
-  event->path[pos++] = '/';
+  __u64 prefix_len;
+  __u64 pos;
+  if (reached_root) {
+    event->path[0] = '/';
+    pos = 1;
+  } else {
+    set_probe_error(event, PROCESS_EVENT_PROBE_ERR_PATH_TRUNCATED);
+    event->path[0] = '.';
+    event->path[1] = '.';
+    event->path[2] = '.';
+    event->path[3] = '/';
+    pos = 4;
+  }
+  prefix_len = pos;
 
 #pragma unroll
   for (int i = MAX_CWD_DEPTH - 1; i >= 0; i--) {
@@ -462,19 +525,28 @@ static __attribute__((noinline)) int fill_path_from_mm_exe_file(
     event->path[pos] = '\0';
   }
 
-  // Success if we recovered something beyond just '/'.
-  return (event->path[0] == '/' && event->path[1] != '\0');
+  // Nothing beyond the leading separator was recovered. Clear the buffer so
+  // userspace falls back to argv[0] rather than reporting a bare "/" or
+  // ".../", neither of which is ever a real executable path.
+  if (pos <= prefix_len) {
+    event->path[0] = '\0';
+    return 0;
+  }
+
+  return 1;
 }
 
 // -----------------------------------------------------------------------
-// Tracepoint: sys_enter_execve
+// Shared sys_enter body for execve and execveat
 //
 // Captures all userspace-readable fields (path, argv, uid/gid, cwd, …)
 // and parks the partially-filled event in inflight_events, keyed by
-// pid_tgid.  The event is completed and emitted by handle_execve_exit.
+// pid_tgid.  The event is completed and emitted by the exit handler.
 // -----------------------------------------------------------------------
-SEC("tracepoint/syscalls/sys_enter_execve")
-int handle_execve_enter(struct syscall_enter_execve_args* ctx) {
+static __always_inline int handle_exec_enter(const char* filename,
+                                             const char* const* argv,
+                                             __u8 syscall_id,
+                                             __u64 exec_flags) {
   // Use per-CPU scratch to build the event without stack overflow.
   // BPF stack is limited to 512 bytes; struct process_event is ~1100 bytes.
   __u32 scratch_key = 0;
@@ -519,12 +591,17 @@ int handle_execve_enter(struct syscall_enter_execve_args* ctx) {
   event->probe_error = 0;
   event->probe_error_mask = 0;
 
+  // Which syscall this came from, and its flags. execveat(AT_EMPTY_PATH) runs
+  // the file behind a descriptor and passes an empty pathname, so path is
+  // recovered from mm->exe_file by the exit handler below.
+  event->syscall_id = syscall_id;
+  event->exec_flags = exec_flags;
+
   // Read command name from the task struct.
   bpf_get_current_comm(&event->comm, sizeof(event->comm));
 
   // Read binary path from userspace.
-  if (bpf_probe_read_user_str(event->path, sizeof(event->path),
-                               ctx->filename) < 0) {
+  if (bpf_probe_read_user_str(event->path, sizeof(event->path), filename) < 0) {
     set_probe_error(event, PROCESS_EVENT_PROBE_ERR_PATH_READ);
   }
 
@@ -533,7 +610,6 @@ int handle_execve_enter(struct syscall_enter_execve_args* ctx) {
   // that &event->args[total_len] + MAX_SINGLE_ARG_LEN is provably in-bounds.
   // Using a variable size for bpf_probe_read_user_str would require the verifier
   // to track off + space_left == MAX_ARGS_LEN symbolically, which it cannot do.
-  const char* const* argv = ctx->argv;
   // __u64 is critical here: the break check `if (total_len > N)` compiles to a
   // direct 64-bit compare (`if r9 > N goto break`), which lets the verifier
   // constrain r9 itself in the fall-through path.  With `unsigned int`, the
@@ -596,15 +672,28 @@ int handle_execve_enter(struct syscall_enter_execve_args* ctx) {
   return 0;
 }
 
+SEC("tracepoint/syscalls/sys_enter_execve")
+int handle_execve_enter(struct syscall_enter_execve_args* ctx) {
+  return handle_exec_enter(
+      ctx->filename, ctx->argv, PROCESS_EVENT_SYSCALL_EXECVE, 0);
+}
+
+SEC("tracepoint/syscalls/sys_enter_execveat")
+int handle_execveat_enter(struct syscall_enter_execveat_args* ctx) {
+  return handle_exec_enter(ctx->filename,
+                           ctx->argv,
+                           PROCESS_EVENT_SYSCALL_EXECVEAT,
+                           (__u64)ctx->flags);
+}
+
 // -----------------------------------------------------------------------
-// Tracepoint: sys_exit_execve
+// Shared sys_exit body for execve and execveat
 //
-// Retrieves the in-flight event built by handle_execve_enter, fills in
-// the actual exit code and syscall duration, copies it to the ring
-// buffer, and submits it.  Always cleans up the inflight_events entry.
+// Retrieves the in-flight event built by the enter handler, fills in the
+// actual exit code and syscall duration, copies it to the ring buffer, and
+// submits it.  Always cleans up the inflight_events entry.
 // -----------------------------------------------------------------------
-SEC("tracepoint/syscalls/sys_exit_execve")
-int handle_execve_exit(struct syscall_exit_execve_args* ctx) {
+static __always_inline int handle_exec_exit(long ret) {
   __u64 pid_tgid = bpf_get_current_pid_tgid();
 
   struct process_event* event =
@@ -615,7 +704,7 @@ int handle_execve_exit(struct syscall_exit_execve_args* ctx) {
   }
 
   // Complete the event with fields only available at syscall exit.
-  event->exit_code = ctx->ret;
+  event->exit_code = ret;
   event->duration = bpf_ktime_get_ns() - event->timestamp;
 
   struct task_struct* task = (struct task_struct*)bpf_get_current_task();
@@ -624,13 +713,13 @@ int handle_execve_exit(struct syscall_exit_execve_args* ctx) {
 
   // If the entry-time filename probe failed, try recovering executable path
   // from task->mm->exe_file at syscall exit.
-  if (ctx->ret == 0 && event->path[0] == '\0') {
+  if (ret == 0 && event->path[0] == '\0') {
     path_recovered = fill_path_from_mm_exe_file(event, task);
   }
 
   // If argv probing failed at sys_enter, recover cmdline from the newly
   // installed mm arg range while still in process context.
-  if (ctx->ret == 0 && event->probe_error) {
+  if (ret == 0 && event->probe_error) {
     cmdline_recovered = fill_args_from_mm(event, task);
   }
 
@@ -640,7 +729,7 @@ int handle_execve_exit(struct syscall_exit_execve_args* ctx) {
   // process image, so bpf_get_current_comm() now returns the new program's
   // comm (e.g. "man").  Use it to populate args so json_cmdline shows at
   // least ["man"] instead of [].
-  if (ctx->ret == 0 && event->probe_error && event->args[0] == '\0') {
+  if (ret == 0 && event->probe_error && event->args[0] == '\0') {
     bpf_get_current_comm(event->args, TASK_COMM_LEN);
     if (event->args[0] != '\0') {
       cmdline_recovered = 1;
@@ -649,7 +738,7 @@ int handle_execve_exit(struct syscall_exit_execve_args* ctx) {
 
   // If any cmdline fallback recovered usable data, clear cmdline-related
   // probe errors.
-  if (ctx->ret == 0 && cmdline_recovered) {
+  if (ret == 0 && cmdline_recovered) {
     event->probe_error_mask &= ~(PROCESS_EVENT_PROBE_ERR_ARGV_PTR_READ |
                                  PROCESS_EVENT_PROBE_ERR_ARGV_STR_READ |
                                  PROCESS_EVENT_PROBE_ERR_MM_READ |
@@ -661,7 +750,7 @@ int handle_execve_exit(struct syscall_exit_execve_args* ctx) {
   }
 
   // If executable path recovery succeeded, clear path-read probe error.
-  if (ctx->ret == 0 && path_recovered) {
+  if (ret == 0 && path_recovered) {
     event->probe_error_mask &= ~PROCESS_EVENT_PROBE_ERR_PATH_READ;
 
     if (event->probe_error_mask == 0U) {
@@ -684,4 +773,16 @@ int handle_execve_exit(struct syscall_exit_execve_args* ctx) {
   bpf_map_delete_elem(&inflight_events, &pid_tgid);
 
   return 0;
+}
+
+SEC("tracepoint/syscalls/sys_exit_execve")
+int handle_execve_exit(struct syscall_exit_execve_args* ctx) {
+  return handle_exec_exit(ctx->ret);
+}
+
+// Both exit tracepoints share one body: the in-flight event is keyed by
+// pid_tgid, so whichever enter handler parked it, the completion is identical.
+SEC("tracepoint/syscalls/sys_exit_execveat")
+int handle_execveat_exit(struct syscall_exit_execve_args* ctx) {
+  return handle_exec_exit(ctx->ret);
 }

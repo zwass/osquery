@@ -28,13 +28,15 @@ struct ProbeErrorReason {
 };
 
 const ProbeErrorReason kProbeErrorReasons[] = {
-  {kProcessEventProbeErrCwdFs, "cwd_fs_read"},
-  {kProcessEventProbeErrCwdDentry, "cwd_dentry_read"},
-  {kProcessEventProbeErrPathRead, "path_read"},
-  {kProcessEventProbeErrArgvPtrRead, "argv_pointer_read"},
-  {kProcessEventProbeErrArgvStrRead, "argv_string_read"},
-  {kProcessEventProbeErrMmRead, "mm_read"},
-  {kProcessEventProbeErrMmArgRange, "mm_arg_range_read"},
+    {kProcessEventProbeErrCwdFs, "cwd_fs_read"},
+    {kProcessEventProbeErrCwdDentry, "cwd_dentry_read"},
+    {kProcessEventProbeErrPathRead, "path_read"},
+    {kProcessEventProbeErrArgvPtrRead, "argv_pointer_read"},
+    {kProcessEventProbeErrArgvStrRead, "argv_string_read"},
+    {kProcessEventProbeErrMmRead, "mm_read"},
+    {kProcessEventProbeErrMmArgRange, "mm_arg_range_read"},
+    {kProcessEventProbeErrCwdTruncated, "cwd_truncated"},
+    {kProcessEventProbeErrPathTruncated, "path_truncated"},
 };
 
 } // namespace
@@ -85,13 +87,15 @@ bool BPFProcessEventSubscriber::generateRow(Row& row,
   row["parent"] = INTEGER(event.ppid);
   row["uid"] = INTEGER(event.uid);
   row["gid"] = INTEGER(event.gid);
-  row["cid"] = INTEGER(event.cgroup_id);
+  row["cid"] = BIGINT(event.cgroup_id);
   row["exit_code"] = SQL_TEXT(std::to_string(event.exit_code));
   row["probe_error"] = INTEGER(probe_error);
   row["probe_error_mask"] = INTEGER(probe_error_mask);
   row["probe_error_reason"] =
       SQL_TEXT(generateProbeErrorReasonColumn(probe_error, probe_error_mask));
-  row["syscall"] = SQL_TEXT("execve");
+  row["syscall"] =
+      SQL_TEXT(event.syscall_id == ProcessEventSyscall::Execveat ? "execveat"
+                                                                 : "execve");
   row["path"] = SQL_TEXT(path);
   row["cwd"] = SQL_TEXT(event.cwd);
   row["duration"] = INTEGER(event.duration);
