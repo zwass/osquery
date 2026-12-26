@@ -145,7 +145,17 @@ struct path {
 
 struct fs_struct {
   int users;
+  struct path root;
   struct path pwd;
+} __attribute__((preserve_access_index));
+
+// The mount a vfsmount is embedded in. Only the fields the walks below need
+// are described; CO-RE resolves each one by name against the kernel's BTF,
+// so the omitted ones do not matter.
+struct mount {
+  struct mount* mnt_parent;
+  struct dentry* mnt_mountpoint;
+  struct vfsmount mnt;
 } __attribute__((preserve_access_index));
 
 struct file;
@@ -227,6 +237,30 @@ struct syscall_enter_execveat_args {
 #define MAX_CWD_DEPTH 8
 #define MAX_CWD_COMPONENT 32
 
+// Steps the walks may take. Stepping out of a mount consumes a step without
+// producing a component, so the budget is larger than MAX_CWD_DEPTH; four
+// spare steps cover the mount nesting seen in practice (a container rootfs
+// over the node root is one).
+#define MAX_PATH_WALK_STEPS (MAX_CWD_DEPTH + 4)
+
+// Offset of a field, resolved through BTF instead of from the shadow structs
+// above. The kernel's struct mount carries fields this program does not
+// describe, so a compile-time offsetof() would point at the wrong place. The
+// 0 is libbpf's BPF_FIELD_BYTE_OFFSET, spelled out to keep the program free
+// of libbpf headers.
+#define CORE_FIELD_BYTE_OFFSET(type, field)                                    \
+  __builtin_preserve_field_info(((type*)0)->field, 0)
+
+static __always_inline struct mount* mount_of(struct vfsmount* mnt) {
+  return (struct mount*)((char*)mnt -
+                         CORE_FIELD_BYTE_OFFSET(struct mount, mnt));
+}
+
+static __always_inline struct vfsmount* vfsmount_of(struct mount* m) {
+  return (struct vfsmount*)((char*)m +
+                            CORE_FIELD_BYTE_OFFSET(struct mount, mnt));
+}
+
 // noinline creates a BPF subprogram with its own independent 512-byte stack
 // frame.  The names[8][32] scratch buffer (256 bytes) plus other locals would
 // overflow the caller's frame if this were inlined.
@@ -250,6 +284,17 @@ static __attribute__((noinline)) void fill_cwd(struct process_event* event,
     return;
   }
 
+  // Where the walk has to stop: the root of the task itself, which is what
+  // the kernel's d_path() renders paths against. For a process on the node
+  // that is the node's root, so a cwd on a separate filesystem (/home here)
+  // comes out whole; for a process in a container it is the container's
+  // rootfs, so the path stays the one the process itself sees instead of
+  // turning into the node-side path of an overlay mount.
+  struct dentry* root_dentry = 0;
+  struct vfsmount* root_mnt = 0;
+  bpf_probe_read_kernel(&root_dentry, sizeof(root_dentry), &fs->root.dentry);
+  bpf_probe_read_kernel(&root_mnt, sizeof(root_mnt), &fs->root.mnt);
+
   struct dentry* mnt_root = 0;
   bpf_probe_read_kernel(&mnt_root, sizeof(mnt_root), &mnt->mnt_root);
 
@@ -265,8 +310,14 @@ static __attribute__((noinline)) void fill_cwd(struct process_event* event,
   int reached_root = 0;
 
 #pragma unroll
-  for (int i = 0; i < MAX_CWD_DEPTH; i++) {
+  for (int i = 0; i < MAX_PATH_WALK_STEPS; i++) {
     if (!dentry) {
+      reached_root = 1;
+      break;
+    }
+
+    // The task's own root: an absolute path ends here.
+    if (dentry == root_dentry && mnt == root_mnt) {
       reached_root = 1;
       break;
     }
@@ -275,11 +326,50 @@ static __attribute__((noinline)) void fill_cwd(struct process_event* event,
     if (bpf_probe_read_kernel(&parent, sizeof(parent), &dentry->d_parent) < 0)
       break;
 
-    // Stop at the mount-point root or the filesystem root.
-    if (parent == dentry || dentry == mnt_root) {
-      reached_root = 1;
-      break;
+    // Root of the current mount, or a dentry with no parent: step out into
+    // the mount this one is mounted on and carry on from the mountpoint.
+    // Without this the walk stopped here and called it the root, so a cwd of
+    // /home/user on a separate /home came out as "/user" -- a well-formed
+    // path to a different directory, with nothing to say it was wrong.
+    if (dentry == mnt_root || parent == dentry) {
+      struct mount* m = mount_of(mnt);
+
+      struct mount* parent_mount = 0;
+      if (bpf_probe_read_kernel(
+              &parent_mount, sizeof(parent_mount), &m->mnt_parent) < 0 ||
+          !parent_mount) {
+        break;
+      }
+
+      // A mount that is its own parent is the top of the tree. Reaching it
+      // means the task's root was never found, which happens when the root
+      // lives in a different mount namespace than the cwd.
+      if (parent_mount == m) {
+        reached_root = 1;
+        break;
+      }
+
+      struct dentry* mountpoint = 0;
+      if (bpf_probe_read_kernel(
+              &mountpoint, sizeof(mountpoint), &m->mnt_mountpoint) < 0 ||
+          !mountpoint) {
+        break;
+      }
+
+      dentry = mountpoint;
+      mnt = vfsmount_of(parent_mount);
+      if (bpf_probe_read_kernel(&mnt_root, sizeof(mnt_root), &mnt->mnt_root) <
+          0) {
+        break;
+      }
+
+      continue;
     }
+
+    // Out of component slots. The explicit lower bound keeps the verifier
+    // from treating count as possibly negative when it indexes names below.
+    if (count < 0 || count >= MAX_CWD_DEPTH)
+      break;
 
     const unsigned char* name_ptr;
     if (bpf_probe_read_kernel(
@@ -424,8 +514,9 @@ static __attribute__((noinline)) int fill_args_from_mm(struct process_event* eve
 // -----------------------------------------------------------------------
 // Executable path recovery helper (sys_exit fallback)
 //
-// Reads task->mm->exe_file->f_path and reconstructs an absolute-ish path
-// within the current mount using dentry walking, similar to CWD recovery.
+// Reads task->mm->exe_file->f_path and reconstructs the path by walking
+// dentries, crossing mount boundaries up to the task's own root, exactly as
+// the CWD recovery above does.
 // -----------------------------------------------------------------------
 static __attribute__((noinline)) int fill_path_from_mm_exe_file(
     struct process_event* event, struct task_struct* task) {
@@ -449,6 +540,17 @@ static __attribute__((noinline)) int fill_path_from_mm_exe_file(
     return 0;
   }
 
+  // The task's root, for the same reason as in fill_cwd(): an executable on a
+  // separate filesystem (/usr is a common one) otherwise loses everything
+  // above that filesystem's own root.
+  struct dentry* root_dentry = 0;
+  struct vfsmount* root_mnt = 0;
+  struct fs_struct* fs = 0;
+  if (bpf_probe_read_kernel(&fs, sizeof(fs), &task->fs) == 0 && fs) {
+    bpf_probe_read_kernel(&root_dentry, sizeof(root_dentry), &fs->root.dentry);
+    bpf_probe_read_kernel(&root_mnt, sizeof(root_mnt), &fs->root.mnt);
+  }
+
   struct dentry* mnt_root = 0;
   bpf_probe_read_kernel(&mnt_root, sizeof(mnt_root), &mnt->mnt_root);
 
@@ -457,8 +559,13 @@ static __attribute__((noinline)) int fill_path_from_mm_exe_file(
   int reached_root = 0;
 
 #pragma unroll
-  for (int i = 0; i < MAX_CWD_DEPTH; i++) {
+  for (int i = 0; i < MAX_PATH_WALK_STEPS; i++) {
     if (!dentry) {
+      reached_root = 1;
+      break;
+    }
+
+    if (root_dentry && dentry == root_dentry && mnt == root_mnt) {
       reached_root = 1;
       break;
     }
@@ -467,10 +574,40 @@ static __attribute__((noinline)) int fill_path_from_mm_exe_file(
     if (bpf_probe_read_kernel(&parent, sizeof(parent), &dentry->d_parent) < 0)
       break;
 
-    if (parent == dentry || dentry == mnt_root) {
-      reached_root = 1;
-      break;
+    if (dentry == mnt_root || parent == dentry) {
+      struct mount* m = mount_of(mnt);
+
+      struct mount* parent_mount = 0;
+      if (bpf_probe_read_kernel(
+              &parent_mount, sizeof(parent_mount), &m->mnt_parent) < 0 ||
+          !parent_mount) {
+        break;
+      }
+
+      if (parent_mount == m) {
+        reached_root = 1;
+        break;
+      }
+
+      struct dentry* mountpoint = 0;
+      if (bpf_probe_read_kernel(
+              &mountpoint, sizeof(mountpoint), &m->mnt_mountpoint) < 0 ||
+          !mountpoint) {
+        break;
+      }
+
+      dentry = mountpoint;
+      mnt = vfsmount_of(parent_mount);
+      if (bpf_probe_read_kernel(&mnt_root, sizeof(mnt_root), &mnt->mnt_root) <
+          0) {
+        break;
+      }
+
+      continue;
     }
+
+    if (count < 0 || count >= MAX_CWD_DEPTH)
+      break;
 
     const unsigned char* name_ptr = 0;
     if (bpf_probe_read_kernel(
