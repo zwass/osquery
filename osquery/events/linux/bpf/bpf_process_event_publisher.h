@@ -31,6 +31,8 @@ constexpr std::uint32_t kProcessEventProbeErrMmRead = 0x00000020U;
 constexpr std::uint32_t kProcessEventProbeErrMmArgRange = 0x00000040U;
 constexpr std::uint32_t kProcessEventProbeErrCwdTruncated = 0x00000080U;
 constexpr std::uint32_t kProcessEventProbeErrPathTruncated = 0x00000100U;
+constexpr std::uint32_t kProcessEventProbeErrCwdComponent = 0x00000200U;
+constexpr std::uint32_t kProcessEventProbeErrPathComponent = 0x00000400U;
 
 /// Which syscall produced an event; mirrors PROCESS_EVENT_SYSCALL_* in the
 /// BPF program

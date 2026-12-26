@@ -24,11 +24,19 @@
 #define PROCESS_EVENT_PROBE_ERR_ARGV_STR_READ 0x00000010U
 #define PROCESS_EVENT_PROBE_ERR_MM_READ 0x00000020U
 #define PROCESS_EVENT_PROBE_ERR_MM_ARG_RANGE 0x00000040U
-// The dentry walk ran out of depth before reaching the root, so the value
-// holds only the innermost MAX_CWD_DEPTH components. Without this flag a
-// too-deep path is indistinguishable from a correct absolute one.
+// The value is not the whole path. Either the walk ran out of depth before
+// reaching the root, leaving the innermost MAX_CWD_DEPTH components behind a
+// leading "...", or the buffer ran out while the components were written back,
+// leaving the outermost ones followed by a trailing "...". Without this flag an
+// incomplete path is indistinguishable from a correct absolute one.
 #define PROCESS_EVENT_PROBE_ERR_CWD_TRUNCATED 0x00000080U
 #define PROCESS_EVENT_PROBE_ERR_PATH_TRUNCATED 0x00000100U
+// A single component did not fit in MAX_CWD_COMPONENT and was cut short. The
+// result still reads as an ordinary name, which is what makes it worth
+// reporting: a 64-character container id arrives as its first 31 characters
+// and looks like a directory that exists.
+#define PROCESS_EVENT_PROBE_ERR_CWD_COMPONENT 0x00000200U
+#define PROCESS_EVENT_PROBE_ERR_PATH_COMPONENT 0x00000400U
 
 // Values for process_event::syscall_id.
 #define PROCESS_EVENT_SYSCALL_EXECVE 0

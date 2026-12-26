@@ -37,6 +37,8 @@ const ProbeErrorReason kProbeErrorReasons[] = {
     {kProcessEventProbeErrMmArgRange, "mm_arg_range_read"},
     {kProcessEventProbeErrCwdTruncated, "cwd_truncated"},
     {kProcessEventProbeErrPathTruncated, "path_truncated"},
+    {kProcessEventProbeErrCwdComponent, "cwd_component_truncated"},
+    {kProcessEventProbeErrPathComponent, "path_component_truncated"},
 };
 
 } // namespace

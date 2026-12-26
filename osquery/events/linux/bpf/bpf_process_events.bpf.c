@@ -381,6 +381,14 @@ static __attribute__((noinline)) void fill_cwd(struct process_event* event,
     if (n <= 0)
       break;
 
+    // bpf_probe_read_kernel_str() returns the bytes written including the
+    // terminator, capped at the buffer size, so a slot filled exactly means
+    // the name was cut short -- or happened to be MAX_CWD_COMPONENT - 1 bytes
+    // long. The check errs that way on purpose: it can claim a truncation that
+    // did not happen, but it never misses one that did.
+    if (n >= MAX_CWD_COMPONENT)
+      set_probe_error(event, PROCESS_EVENT_PROBE_ERR_CWD_COMPONENT);
+
     count++;
     dentry = parent;
   }
@@ -418,12 +426,32 @@ static __attribute__((noinline)) void fill_cwd(struct process_event* event,
     if (i >= count)
       continue;
 
-    // Ensure there is room for this component (MAX_CWD_COMPONENT bytes) plus
-    // one extra byte for the following '/' or final '\0'.
-    // After this check the verifier knows pos <= MAX_PATH_LEN - MAX_CWD_COMPONENT - 1,
-    // so event->cwd[pos .. pos+MAX_CWD_COMPONENT] is provably in-bounds.
-    if (pos >= MAX_PATH_LEN - MAX_CWD_COMPONENT)
+    // Out of buffer: there is no longer room for a component (MAX_CWD_COMPONENT
+    // bytes) plus one byte for the following '/' or final '\0'. The check also
+    // tells the verifier that pos <= MAX_PATH_LEN - MAX_CWD_COMPONENT - 1
+    // below, making event->cwd[pos .. pos+MAX_CWD_COMPONENT] provably
+    // in-bounds.
+    //
+    // Components are written root-most first, so what is lost
+    // here is the innermost part of the path -- the part that identifies the
+    // directory -- while the prefix left behind reads as a complete path to an
+    // ancestor. Mark the value and report it: a leading "..." means ancestors
+    // are missing, a trailing one means leaves are.
+    if (pos >= MAX_PATH_LEN - MAX_CWD_COMPONENT) {
+      set_probe_error(event, PROCESS_EVENT_PROBE_ERR_CWD_TRUNCATED);
+
+      // The component before this one left a separator behind, so the ellipsis
+      // goes in as-is. The bound is what lets the verifier see that the three
+      // writes are in range.
+      if (pos < MAX_PATH_LEN - 4) {
+        event->cwd[pos] = '.';
+        event->cwd[pos + 1] = '.';
+        event->cwd[pos + 2] = '.';
+        pos += 3;
+      }
+
       break;
+    }
 
     // Copy the name directly from the BPF stack (PTR_TO_STACK) into the CWD
     // buffer (PTR_TO_MAP_VALUE).  This replaces a character-by-character loop
@@ -619,6 +647,14 @@ static __attribute__((noinline)) int fill_path_from_mm_exe_file(
     if (n <= 0)
       break;
 
+    // bpf_probe_read_kernel_str() returns the bytes written including the
+    // terminator, capped at the buffer size, so a slot filled exactly means
+    // the name was cut short -- or happened to be MAX_CWD_COMPONENT - 1 bytes
+    // long. The check errs that way on purpose: it can claim a truncation that
+    // did not happen, but it never misses one that did.
+    if (n >= MAX_CWD_COMPONENT)
+      set_probe_error(event, PROCESS_EVENT_PROBE_ERR_PATH_COMPONENT);
+
     count++;
     dentry = parent;
   }
@@ -643,8 +679,26 @@ static __attribute__((noinline)) int fill_path_from_mm_exe_file(
     if (i >= count)
       continue;
 
-    if (pos >= MAX_PATH_LEN - MAX_CWD_COMPONENT)
+    // Out of buffer. Components are written root-most first, so what is lost
+    // here is the innermost part of the path -- the part that identifies the
+    // directory -- while the prefix left behind reads as a complete path to an
+    // ancestor. Mark the value and report it: a leading "..." means ancestors
+    // are missing, a trailing one means leaves are.
+    if (pos >= MAX_PATH_LEN - MAX_CWD_COMPONENT) {
+      set_probe_error(event, PROCESS_EVENT_PROBE_ERR_PATH_TRUNCATED);
+
+      // The component before this one left a separator behind, so the ellipsis
+      // goes in as-is. The bound is what lets the verifier see that the three
+      // writes are in range.
+      if (pos < MAX_PATH_LEN - 4) {
+        event->path[pos] = '.';
+        event->path[pos + 1] = '.';
+        event->path[pos + 2] = '.';
+        pos += 3;
+      }
+
       break;
+    }
 
     long len = bpf_probe_read_kernel_str(
         event->path + pos, MAX_CWD_COMPONENT, names[i]);
