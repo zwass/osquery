@@ -120,4 +120,91 @@ TEST_F(BPFProcessEventsTests, test_path_read_fallback_to_argv0) {
   EXPECT_EQ(row["probe_error_reason"], "");
 }
 
+TEST_F(BPFProcessEventsTests, test_execveat_syscall_column) {
+  BPFProcessEvent event = {};
+  event.timestamp = 1;
+  event.pid = 1;
+  event.exit_code = 0;
+  event.syscall_id = ProcessEventSyscall::Execveat;
+  event.path = "/proc/self/fd/3";
+
+  Row row;
+  bool status = BPFProcessEventSubscriber::generateRow(row, event);
+  ASSERT_TRUE(status);
+
+  EXPECT_EQ(row["syscall"], "execveat");
+}
+
+// cgroup ids are cgroupfs inode numbers and outgrow 32 bits on long-running
+// hosts, so the value must survive the trip to the cid column intact.
+TEST_F(BPFProcessEventsTests, test_cgroup_id_beyond_32_bits) {
+  BPFProcessEvent event = {};
+  event.timestamp = 1;
+  event.pid = 1;
+  event.exit_code = 0;
+  event.cgroup_id = 4294967297ULL; // 2^32 + 1
+
+  Row row;
+  bool status = BPFProcessEventSubscriber::generateRow(row, event);
+  ASSERT_TRUE(status);
+
+  EXPECT_EQ(row["cid"], "4294967297");
+}
+
+TEST_F(BPFProcessEventsTests, test_truncated_path_reasons) {
+  BPFProcessEvent event = {};
+  event.timestamp = 1;
+  event.pid = 1;
+  event.exit_code = 0;
+  event.probe_error = 1;
+  event.probe_error_mask = kProcessEventProbeErrCwdTruncated;
+  event.cwd = ".../gg/hh/ii/jj";
+
+  Row row;
+  bool status = BPFProcessEventSubscriber::generateRow(row, event);
+  ASSERT_TRUE(status);
+
+  EXPECT_EQ(row["probe_error"], "1");
+  EXPECT_EQ(row["probe_error_reason"], "cwd_truncated");
+  EXPECT_EQ(row["cwd"], ".../gg/hh/ii/jj");
+}
+
+// A component cut short and a buffer that ran out are reported separately from
+// a walk that ran out of depth: the value here is a path whose leaves are
+// missing, not whose ancestors are, and one of its components is not the name
+// the kernel holds.
+TEST_F(BPFProcessEventsTests, test_truncated_component_reasons) {
+  BPFProcessEvent event = {};
+  event.timestamp = 1;
+  event.pid = 1;
+  event.exit_code = 0;
+  event.probe_error = 1;
+  event.probe_error_mask =
+      kProcessEventProbeErrCwdTruncated | kProcessEventProbeErrCwdComponent;
+  event.cwd = "/run/containerd/io.containerd.runtime.v2.task/k8s.io/...";
+
+  Row row;
+  bool status = BPFProcessEventSubscriber::generateRow(row, event);
+  ASSERT_TRUE(status);
+
+  EXPECT_EQ(row["probe_error"], "1");
+  EXPECT_EQ(row["probe_error_reason"], "cwd_truncated,cwd_component_truncated");
+}
+
+TEST_F(BPFProcessEventsTests, test_truncated_exe_path_component_reason) {
+  BPFProcessEvent event = {};
+  event.timestamp = 1;
+  event.pid = 1;
+  event.exit_code = 0;
+  event.probe_error = 1;
+  event.probe_error_mask = kProcessEventProbeErrPathComponent;
+  event.path = "/opt/0123456789012345678901234567890/bin";
+
+  Row row;
+  bool status = BPFProcessEventSubscriber::generateRow(row, event);
+  ASSERT_TRUE(status);
+
+  EXPECT_EQ(row["probe_error_reason"], "path_component_truncated");
+}
+
 } // namespace osquery

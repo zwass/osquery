@@ -49,13 +49,34 @@ function(build_bpf_skeleton target_name bpf_source output_skeleton)
   get_filename_component(bpf_source_abs "${bpf_source}" ABSOLUTE)
   get_filename_component(bpf_source_name "${bpf_source}" NAME_WE)
   
-  # Use clang from osquery toolchain
-  set(CLANG_BPF "/usr/local/osquery-toolchain/usr/bin/clang")
+  # The clang used to compile the BPF program, overridable with -DBPF_CLANG.
+  # The osquery toolchain clang (11.0.0) compiles the program but does not
+  # unroll the cwd loops, so the kernel verifier rejects the result at load
+  # time with -EACCES. A newer clang (18 verified) is needed for a usable
+  # build.
+  if(NOT BPF_CLANG)
+    set(BPF_CLANG "/usr/local/osquery-toolchain/usr/bin/clang")
+  endif()
+
+  set(CLANG_BPF "${BPF_CLANG}")
   
   if(NOT EXISTS "${CLANG_BPF}")
     message(FATAL_ERROR "Clang not found at ${CLANG_BPF}")
   endif()
   
+  # Ask the selected clang where its own builtin headers live, instead of
+  # hardcoding a version-specific path.
+  execute_process(
+    COMMAND "${CLANG_BPF}" -print-resource-dir
+    OUTPUT_VARIABLE bpf_clang_resource_dir
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE bpf_clang_resource_dir_err
+  )
+
+  if(NOT bpf_clang_resource_dir_err EQUAL 0)
+    message(FATAL_ERROR "Failed to query the resource dir of ${CLANG_BPF}")
+  endif()
+
   # Output paths
   set(bpf_object "${CMAKE_CURRENT_BINARY_DIR}/${bpf_source_name}.bpf.o")
   
@@ -67,8 +88,9 @@ function(build_bpf_skeleton target_name bpf_source output_skeleton)
     -D__TARGET_ARCH_${CMAKE_SYSTEM_PROCESSOR}
     -D__BPF_TRACING__
     -nostdinc
-    -I/usr/local/osquery-toolchain/usr/lib/clang/9.0.1/include  # For compiler builtins (stdbool.h, stdint.h, etc)
-    -I/usr/local/osquery-toolchain/usr/include  # For kernel headers (linux/stddef.h, etc)
+    -I${bpf_clang_resource_dir}/include  # For compiler builtins (stdbool.h, stdint.h, etc)
+    -I/usr/include  # For kernel headers (linux/stddef.h, etc)
+    -I/usr/include/${CMAKE_SYSTEM_PROCESSOR}-linux-gnu  # For asm/types.h
     -I${CMAKE_CURRENT_SOURCE_DIR}   # For our headers
     -I${CMAKE_SOURCE_DIR}/libraries/cmake/source/libbpf/src/include  # For linux/types.h etc
     -I${CMAKE_SOURCE_DIR}/libraries/cmake/source/libbpf/src/include/uapi  # For UAPI headers

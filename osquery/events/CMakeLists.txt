@@ -88,8 +88,13 @@ function(generateOsqueryEvents)
     add_dependencies(osquery_events bpf_process_events_skeleton)
     
     # Add include directory for generated skeleton and libbpf uapi headers
+    # The shim directory must come first: libbpf's own include dir carries a
+    # linux/kernel.h that defines min()/max() as function-like macros, which
+    # breaks glog's logging.h in unrelated translation units. The shim
+    # include_next's the real header and undefines both for C++.
     target_include_directories(osquery_events PRIVATE
       ${CMAKE_CURRENT_BINARY_DIR}
+      ${CMAKE_SOURCE_DIR}/libraries/cmake/source/libbpf/include
       ${CMAKE_SOURCE_DIR}/libraries/cmake/source/libbpf/src/include
     )
 
